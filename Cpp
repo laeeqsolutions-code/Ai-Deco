@@ -1,0 +1,236 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/EditorUI.hpp>
+#include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/ui/Notification.hpp>
+#include <Geode/utils/web.hpp>
+#include <Geode/utils/async.hpp>
+#include <algorithm>
+#include <set>
+
+using namespace geode::prelude;
+
+static char const* SYSTEM_PROMPT =
+    "You are a Geometry Dash editor agent that builds and decorates levels. Reply with ONLY JSON: "
+    "{\"actions\":[{\"op\":\"add\",\"id\":1,\"x\":12,\"y\":0,\"rot\":0,\"scale\":1,\"props\":{\"24\":\"-1\"}},"
+    "{\"op\":\"move\",\"i\":3,\"dx\":1,\"dy\":0},{\"op\":\"delete\",\"i\":4}]}. "
+    "x and y are grid cells (decimals allowed), y=0 sits on the ground. i is an index from the level list. "
+    "To change an object, delete it and add a new one. "
+    "props are raw object string keys: 4 flipX, 5 flipY, 21 color channel, 22 detail color channel, "
+    "24 Z layer, 25 Z order, 57 groups joined by dots. "
+    "Triggers are objects too: color 899 (7,8,9 = RGB, 10 = seconds, 23 = channel), "
+    "move 901, pulse 1006, alpha 1007, rotate 1346. "
+    "When decorating, keep the gameplay unchanged, put deco behind it, never hide hazards, "
+    "and use object IDs you are sure of or that already appear in the level.";
+
+class AIPopup : public Popup {
+protected:
+    EditorUI* m_editor = nullptr;
+    TextInput* m_request = nullptr;
+    TextInput* m_from = nullptr;
+    TextInput* m_to = nullptr;
+    CCLabelBMFont* m_status = nullptr;
+    std::vector<Ref<GameObject>> m_seen;
+    async::TaskHolder<web::WebResponse> m_task;
+
+    TextInput* addInput(char const* hint, char const* value, float y) {
+        auto input = TextInput::create(280.f, hint);
+        input->setCommonFilter(CommonFilter::Any);
+        input->setMaxCharCount(500);
+        input->setString(value);
+        input->setPosition({170.f, y});
+        m_mainLayer->addChild(input);
+        return input;
+    }
+
+    bool init(EditorUI* editor) {
+        if (!Popup::init(340.f, 240.f)) return false;
+        m_editor = editor;
+        this->setTitle("Editor AI");
+
+        m_request = addInput("What should the AI do?", "decorate this level", 180.f);
+        m_from = addInput("From block", "0", 140.f);
+        m_to = addInput("To block", "100", 100.f);
+
+        m_status = CCLabelBMFont::create("Ready", "chatFont.fnt");
+        m_status->setPosition({170.f, 65.f});
+        m_mainLayer->addChild(m_status);
+
+        auto button = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Run"), this, menu_selector(AIPopup::onRun));
+        auto menu = CCMenu::create();
+        menu->setPosition({170.f, 30.f});
+        menu->addChild(button);
+        m_mainLayer->addChild(menu);
+        return true;
+    }
+
+    void setStatus(std::string const& text) {
+        m_status->setString(text.c_str());
+        m_status->limitLabelWidth(300.f, 1.f, 0.3f);
+    }
+
+    static int readInt(TextInput* input, int fallback) {
+        return numFromString<int>(std::string(input->getString())).unwrapOr(fallback);
+    }
+
+    // describe the chosen part of the level to the AI
+    std::string readLevel(int from, int to) {
+        m_seen.clear();
+        std::string out;
+        for (auto obj : CCArrayExt<GameObject*>(m_editor->m_editorLayer->m_objects)) {
+            float x = (obj->getPositionX() - 15.f) / 30.f;
+            float y = (obj->getPositionY() - 15.f) / 30.f;
+            if (x < from || x > to) continue;
+            out += fmt::format("i={} id={} x={:.1f} y={:.1f} rot={:.0f}\n",
+                m_seen.size(), obj->m_objectID, x, y, obj->getRotation());
+            m_seen.push_back(obj);
+            if (m_seen.size() >= 1500) break;
+        }
+        return out;
+    }
+
+    void onRun(CCObject*) {
+        if (m_task.isPending()) return;
+
+        auto mod = Mod::get();
+        auto url = mod->getSettingValue<std::string>("api-url");
+        auto key = mod->getSettingValue<std::string>("api-key");
+        auto model = mod->getSettingValue<std::string>("model");
+        if (url.empty() || key.empty() || model.empty()) {
+            return setStatus("Set URL, key and model in mod settings");
+        }
+        if (!url.starts_with("https://")) {
+            return setStatus("API URL must start with https://");
+        }
+
+        int from = readInt(m_from, 0);
+        int to = readInt(m_to, from + 100);
+        if (to < from) return setStatus("'To' must be bigger than 'From'");
+
+        auto level = readLevel(from, to);
+        if (m_seen.size() >= 1500) return setStatus("Too many objects, use a smaller range");
+
+        auto prompt = fmt::format("Request: {}\nWork between block {} and {}.\nLevel objects:\n{}",
+            std::string(m_request->getString()), from, to, level);
+
+        auto system = matjson::makeObject({{"role", "system"}, {"content", SYSTEM_PROMPT}});
+        auto user = matjson::makeObject({{"role", "user"}, {"content", prompt}});
+        auto body = matjson::makeObject({
+            {"model", model},
+            {"messages", std::vector<matjson::Value>{system, user}}
+        });
+
+        auto req = web::WebRequest();
+        req.header("Authorization", "Bearer " + key);
+        req.header("Content-Type", "application/json");
+        req.bodyJSON(body);
+        req.timeout(std::chrono::seconds(300));
+
+        setStatus("Working... keep this window open");
+        m_task.spawn(req.post(url), [this](web::WebResponse res) {
+            this->onResponse(std::move(res));
+        });
+    }
+
+    void onResponse(web::WebResponse res) {
+        if (!res.ok()) {
+            log::warn("API error {}: {}", res.code(), res.string().unwrapOr(""));
+            return setStatus(fmt::format("API error {} (see Geode logs)", res.code()));
+        }
+        auto json = res.json();
+        if (json.isErr()) return setStatus("Server did not return JSON");
+
+        auto content = json.unwrap()["choices"][0]["message"]["content"]
+            .asString().unwrapOr("");
+        auto first = content.find('{');
+        auto last = content.rfind('}');
+        if (first == std::string::npos || last == std::string::npos || last < first) {
+            return setStatus("AI reply had no actions, try again");
+        }
+        auto parsed = matjson::parse(content.substr(first, last - first + 1));
+        if (parsed.isErr()) return setStatus("Broken JSON (try a smaller range)");
+
+        std::string data;
+        std::set<int> deleted;
+        int added = 0, moved = 0;
+        auto root = parsed.unwrap();
+
+        m_editor->deselectAll();
+        for (auto& a : root["actions"]) {
+            auto op = a["op"].asString().unwrapOr("");
+            if (op == "add") {
+                int id = static_cast<int>(a["id"].asDouble().unwrapOr(0));
+                double x = a["x"].asDouble().unwrapOr(-1);
+                double y = a["y"].asDouble().unwrapOr(-1);
+                if (id <= 0 || x < 0 || y < 0 || y > 80 || added >= 3000) continue;
+
+                data += fmt::format("1,{},2,{},3,{},6,{},32,{}", id, x * 30 + 15, y * 30 + 15,
+                    a["rot"].asDouble().unwrapOr(0),
+                    std::clamp(a["scale"].asDouble().unwrapOr(1), 0.1, 10.0));
+                for (auto& p : a["props"]) {
+                    auto name = p.getKey().value_or("");
+                    auto value = p.asString().unwrapOr("");
+                    if (numFromString<int>(name).isErr() || value.empty()) continue;
+                    if (value.find_first_of(",;") != std::string::npos) continue;
+                    data += fmt::format(",{},{}", name, value);
+                }
+                data += ";";
+                ++added;
+                continue;
+            }
+
+            int i = static_cast<int>(a["i"].asDouble().unwrapOr(-1));
+            if (i < 0 || i >= static_cast<int>(m_seen.size()) || deleted.count(i)) continue;
+            if (op == "delete") {
+                m_editor->deleteObject(m_seen[i], false);
+                deleted.insert(i);
+            } else if (op == "move") {
+                float dx = a["dx"].asDouble().unwrapOr(0) * 30;
+                float dy = a["dy"].asDouble().unwrapOr(0) * 30;
+                m_editor->moveObject(m_seen[i], {dx, dy});
+                ++moved;
+            }
+        }
+        if (!data.empty()) m_editor->pasteObjects(data, true, false);
+
+        Notification::create(
+            fmt::format("Added {}, moved {}, deleted {}", added, moved, deleted.size()),
+            NotificationIcon::Success)->show();
+        this->onClose(nullptr);
+    }
+
+public:
+    static AIPopup* create(EditorUI* editor) {
+        auto popup = new AIPopup();
+        if (popup->init(editor)) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+class $modify(AIEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* layer) {
+        if (!EditorUI::init(layer)) return false;
+
+        auto sprite = ButtonSprite::create("AI");
+        sprite->setScale(0.6f);
+        auto button = CCMenuItemSpriteExtra::create(
+            sprite, this, menu_selector(AIEditorUI::onAI));
+
+        auto size = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setID("ai-menu"_spr);
+        menu->setPosition({size.width - 100.f, size.height - 55.f});
+        menu->addChild(button);
+        this->addChild(menu, 10);
+        return true;
+    }
+
+    void onAI(CCObject*) {
+        AIPopup::create(this)->show();
+    }
+};
